@@ -1,5 +1,7 @@
 """Public synthetic example. Run this file directly with Python 3.10+."""
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -33,6 +35,20 @@ class SignalReplayTest(unittest.TestCase):
             self.assertEqual((result["recovery_blocked_signals"], result["recovery_block_events"]), (1, 2))
             self.assertEqual(result["windows"][1]["mean_pct"], "1.0000")
             self.assertEqual(result["windows"][3]["missing"], 1)
+
+            database = day / "snapshot.sqlite3"
+            with closing(sqlite3.connect(database)) as con:
+                con.execute("CREATE TABLE system_events (id INTEGER PRIMARY KEY, timestamp_iso TEXT, "
+                            "event_type TEXT, payload_json TEXT)")
+                for line in events:
+                    event = json.loads(line)["data"]
+                    con.execute("INSERT INTO system_events VALUES (NULL, ?, ?, ?)",
+                                ("2000-01-03T00:00:55+00:00", event["event_type"], json.dumps(event["payload"])))
+                for clock, kind in [("2000-01-03T15:00:00+00:00", "R5_STOCK_SIGNAL_FUNNEL"),
+                                    ("2000-01-03T00:00:55+00:00", "UNRELATED_EVENT")]:
+                    con.execute("INSERT INTO system_events VALUES (NULL, ?, ?, ?)", (clock, kind, "invalid"))
+                con.commit()
+            self.assertEqual(summarize(day, database), result)
 
 
 if __name__ == "__main__":
