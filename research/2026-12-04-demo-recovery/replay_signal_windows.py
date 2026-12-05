@@ -5,6 +5,8 @@ Python 3.10+. Prints aggregates only. Reads local files, makes no network calls.
 """
 import argparse
 import json
+import sqlite3
+from contextlib import closing
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -15,10 +17,7 @@ KST = timezone(timedelta(hours=9))
 WINDOWS = (1, 3, 5, 10)
 
 
-def read_signals(day):
-    signals, endings = {}, {}
-    blocked_ids = set()
-    attempts = 0
+def log_events(day):
     for path in sorted((day / "DIAGNOSTICS").glob("program_events_*.jsonl")):
         with path.open(encoding="utf-8-sig") as stream:
             for line in stream:
@@ -26,23 +25,44 @@ def read_signals(day):
                 event = row["data"]
                 if event.get("event_type") != "R5_STOCK_SIGNAL_FUNNEL":
                     continue
-                data = event["payload"]
-                key = data.get("signal_opportunity_id") or data.get("opportunity_id")
-                stage = data["stage"]
-                if stage == "FIRST_BUY_SIGNAL":
-                    if not key or key in signals:
-                        raise ValueError("Missing or duplicate original signal")
-                    stamp = datetime.fromisoformat(row["timestamp_iso"])
-                    if stamp.tzinfo is None:
-                        raise ValueError("Missing time zone")
-                    signals[key] = (stamp.astimezone(KST), data["symbol"])
-                elif stage == "ENTRY_INTENT_CANCELLED":
-                    if not key or key in endings:
-                        raise ValueError("Missing or duplicate cancellation identity")
-                    endings[key] = data["reason"]
-                elif stage == "ORDER_AUTHORITY_PRECHECK_BLOCKED" and data.get("blockers") == ["ORDER_RECOVERY_PENDING"]:
-                    attempts += 1
-                    blocked_ids.add(key)
+                yield row["timestamp_iso"], event["payload"]
+
+
+def snapshot_events(day, database):
+    start = datetime.strptime(day.name, "%Y-%m-%d").replace(tzinfo=KST).astimezone(timezone.utc)
+    end = start + timedelta(days=1)
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+        rows = con.execute(
+            "SELECT timestamp_iso, payload_json FROM system_events WHERE timestamp_iso >= ? "
+            "AND timestamp_iso < ? AND event_type = ? ORDER BY id",
+            (start.isoformat(), end.isoformat(), "R5_STOCK_SIGNAL_FUNNEL"),
+        )
+        for clock, payload in rows:
+            yield clock, json.loads(payload)
+
+
+def read_signals(day, database=None):
+    signals, endings = {}, {}
+    blocked_ids = set()
+    attempts = 0
+    stream = log_events(day) if database is None else snapshot_events(day, database)
+    for clock, data in stream:
+        key = data.get("signal_opportunity_id") or data.get("opportunity_id")
+        stage = data["stage"]
+        if stage == "FIRST_BUY_SIGNAL":
+            if not key or key in signals:
+                raise ValueError("Missing or duplicate original signal")
+            stamp = datetime.fromisoformat(clock)
+            if stamp.tzinfo is None:
+                raise ValueError("Missing time zone")
+            signals[key] = (stamp.astimezone(KST), data["symbol"])
+        elif stage == "ENTRY_INTENT_CANCELLED":
+            if not key or key in endings:
+                raise ValueError("Missing or duplicate cancellation identity")
+            endings[key] = data["reason"]
+        elif stage == "ORDER_AUTHORITY_PRECHECK_BLOCKED" and data.get("blockers") == ["ORDER_RECOVERY_PENDING"]:
+            attempts += 1
+            blocked_ids.add(key)
     if not signals or not blocked_ids <= signals.keys():
         raise ValueError("Incomplete signal linkage")
     return signals, endings, blocked_ids, attempts
@@ -68,8 +88,8 @@ def read_bars(day):
     return bars
 
 
-def summarize(day):
-    signals, endings, blocked, attempts = read_signals(day)
+def summarize(day, database=None):
+    signals, endings, blocked, attempts = read_signals(day, database)
     bars = read_bars(day)
     outcomes = Counter(endings.get(k, "NO_CANCELLATION_RECORDED") for k in signals)
     result = {"original_signals": len(signals), "cancellation_reasons": dict(outcomes),
@@ -100,4 +120,6 @@ def summarize(day):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("day", type=Path)
-    print(json.dumps(summarize(parser.parse_args().day), indent=2))
+    parser.add_argument("--sqlite", type=Path, help="read signals from a local SQLite snapshot with UTC timestamps")
+    args = parser.parse_args()
+    print(json.dumps(summarize(args.day, args.sqlite), indent=2))
